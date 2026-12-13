@@ -49,6 +49,7 @@ import json
 import numpy as np
 import torch
 
+from groot_interp.das import load_basis
 from groot_interp.head import Patch, Site
 from groot_interp.probe import Probe, add_probe_args, clean_actions, load, out_dir, run
 
@@ -69,7 +70,10 @@ class Claim:
         part = part or "all"
         if not eq or preserve not in PRESERVE or part not in ("all", "sub", "comp"):
             raise ValueError(f"bad claim {text!r}: expected SITE[:all|sub|comp]=frame|task|none")
-        return cls(Site.parse(site), part, preserve)
+        site = Site.parse(site)
+        if site.kind == "text" and part != "all":
+            raise ValueError(f"bad claim {text!r}: the text site can only be resampled whole (instructions differ in length)")
+        return cls(site, part, preserve)
 
     def __str__(self) -> str:
         return f"{self.site}" + (f":{self.part}" if self.part != "all" else "") + f"={self.preserve}"
@@ -156,8 +160,11 @@ def main():
     claims = [Claim.parse(c) for c in args.claim]
     bases = {}
     for path in args.basis:
-        saved = torch.load(path, map_location="cpu")
-        bases[Site.parse(saved["site"])] = (saved["basis"], path)
+        saved = load_basis(path)
+        site = Site.parse(saved["site"])
+        if site in bases:
+            raise ValueError(f"two --basis files for {site}: {bases[site][1]} and {path}")
+        bases[site] = (saved["basis"], path)
     for c in claims:
         if c.part != "all" and c.site not in bases:
             raise ValueError(f"claim {c} needs --basis with a DAS file for site {c.site}")
@@ -171,9 +178,9 @@ def main():
     result = score(head, probe, clean, claims, {s: b.to(dev) for s, (b, _) in bases.items()}, idx, args.resamples, args.seed)
     row = {"hypothesis": [str(c) for c in claims], "bases": {str(s): str(p) for s, (_, p) in bases.items()},
            "node": str(node), "weights": args.weights, "split": args.split, "resamples": args.resamples,
-           "tasks": probe.tasks, **result}
-    out = out_dir(node, args.weights)
-    out.mkdir(parents=True, exist_ok=True)
+           "seed": args.seed, "early": args.early, "train_frames": args.train_frames, "test_frames": args.test_frames,
+           "action_horizon": probe.noise.shape[1], "tasks": probe.tasks, **result}
+    out = out_dir(node, args)
     with (out / "scrub.jsonl").open("a") as f:
         f.write(json.dumps(row) + "\n")
     print(json.dumps({k: v for k, v in row.items() if k != "per_task"}, indent=2))

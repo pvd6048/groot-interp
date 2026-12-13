@@ -99,10 +99,11 @@ def interchange(h: torch.Tensor, source: torch.Tensor, part: str, basis: torch.T
     """h with `part` of it taken from `source` (see Patch). Computed in fp32, returned in h's dtype."""
     if part == "all":
         return source.to(h.dtype)
-    diff = source.float() - h.float()
-    proj = (diff @ basis.to(diff.dtype)) @ basis.T.to(diff.dtype)
-    out = h.float() + proj if part == "sub" else source.float() - proj
-    return out.to(h.dtype)
+    with torch.autocast(h.device.type, enabled=False):  # autocast would run the projection in bf16
+        diff = source.float() - h.float()
+        proj = (diff @ basis.to(diff.dtype)) @ basis.T.to(diff.dtype)
+        out = h.float() + proj if part == "sub" else source.float() - proj
+        return out.to(h.dtype)
 
 
 class _Captured(Exception):

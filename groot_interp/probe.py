@@ -46,7 +46,7 @@ class Probe:
     embodiment_id: torch.Tensor  # (N,)
     action: torch.Tensor  # (N, H, A) demo action chunk (normalized, as the model predicts it)
     action_mask: torch.Tensor  # (N, H, A)
-    noise: torch.Tensor  # (N, H, A) initial sampling noise of each frame
+    noise: torch.Tensor  # (N, H_model, A) initial sampling noise of each frame; H_model >= H, see build_probe
     meta: dict = field(default_factory=dict)
 
     @property
@@ -66,11 +66,12 @@ class Probe:
 
 def run(head, probe: Probe, i: torch.Tensor, t: torch.Tensor, patches=(), record=()):
     """Actions (B, H, dims) of the pairs (frame i, instruction t), with frame i's noise, and the
-    recorded DiT activations."""
+    recorded DiT activations. The model samples H_model steps; as in GR00T's decode_action, only the
+    first H (the demo chunk's length) are used."""
     dev = probe.noise.device
     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=AMP):
         actions, recorded = sample_actions(head, probe.obs(i, t), probe.embodiment_id[i], probe.noise[i], patches, record)
-    return actions[..., : probe.dims].float(), recorded
+    return actions[:, : probe.action.shape[1], : probe.dims].float(), recorded
 
 
 @torch.no_grad()
@@ -121,7 +122,8 @@ def _encode(model, inputs: dict):
 @torch.no_grad()
 def _check(model, inputs: dict, images, texts) -> float:
     """Relative difference between GR00T's get_action and our cached-feature sampler on one batch
-    with the same initial noise. Large values mean the action head no longer matches head.py."""
+    with the same initial noise, on the action steps the analyses use (the demo chunk's). Large values
+    mean the action head no longer matches head.py."""
     torch.manual_seed(SEED)
     with torch.autocast(model.device.type, dtype=torch.bfloat16, enabled=AMP):
         ref = model.get_action(inputs)["action_pred"].float()
@@ -133,8 +135,8 @@ def _check(model, inputs: dict, images, texts) -> float:
     vl = VL(torch.stack(images), text, torch.arange(text.shape[1], device=text.device)[None] < lengths[:, None])
     with torch.autocast(model.device.type, dtype=torch.bfloat16, enabled=AMP):
         ours, _ = sample_actions(model.action_head, Obs(vl, action_inputs["state"]), action_inputs["embodiment_id"], noise)
-    dims = int(action_inputs["action_mask"][0, 0].sum())
-    ref, ours = ref[..., :dims], ours[..., :dims].float()
+    steps, dims = action_inputs["action"].shape[1], int(action_inputs["action_mask"][0, 0].sum())
+    ref, ours = ref[:, :steps, :dims], ours[:, :steps, :dims].float()
     return float((ours - ref).norm() / ref.norm().clamp_min(1e-8))
 
 
@@ -144,7 +146,7 @@ def build_probe(model, processor, mcfg, tasks: list[str], train_per_task: int, t
 
     device = model.device
     frames, own, test = [], [], []
-    images, texts = [], []  # per frame: list over instructions
+    images, texts = [], []  # per frame: list over instructions; in RAM, so that the GPU holds the cache only once
     acts = {"state": [], "embodiment_id": [], "action": [], "action_mask": []}
     check = None
     for ti, letter in enumerate(tasks):
@@ -162,14 +164,18 @@ def build_probe(model, processor, mcfg, tasks: list[str], train_per_task: int, t
                 if t_letter == letter:
                     for k in acts:
                         acts[k].append(action_inputs[k])
-                    if check is None:
+                    if check is None:  # first batch: stop before encoding the rest if it fails
                         check = _check(model, inputs, img, txt)
+                        if not check <= CHECK_FAIL:  # written so that NaN fails too
+                            raise RuntimeError(
+                                f"cached-feature sampler differs from GR00T's get_action by {check:.3f} (relative): "
+                                "re-check groot_interp/head.py against the pinned GR00T action head")
             for b, (e, s, is_test) in enumerate(part):
                 frames.append((letter, e, s))
                 own.append(ti)
                 test.append(is_test)
-                images.append(torch.stack([img[b] for img, _ in per_instr]))
-                texts.append([txt[b] for _, txt in per_instr])
+                images.append(torch.stack([img[b] for img, _ in per_instr]).cpu())
+                texts.append([txt[b].cpu() for _, txt in per_instr])
         print(f"probe: task {letter}, {sum(1 for p in picks if not p[2])} train + {sum(1 for p in picks if p[2])} test frames", flush=True)
         del demos
 
@@ -177,6 +183,9 @@ def build_probe(model, processor, mcfg, tasks: list[str], train_per_task: int, t
     if any([len(f) for f in row] != text_len for row in texts) or len({im.shape for im in images}) != 1:
         raise ValueError("image or text token counts vary between frames; the cache assumes they do not")
     s_max = max(text_len)
+    image = torch.empty(len(frames), *images[0].shape, dtype=CACHE_DTYPE, device=device)
+    for n, feats in enumerate(images):
+        image[n] = feats
     text = torch.zeros(len(frames), len(tasks), s_max, images[0].shape[-1], dtype=CACHE_DTYPE, device=device)
     for n, row in enumerate(texts):
         for t, feats in enumerate(row):
@@ -184,29 +193,45 @@ def build_probe(model, processor, mcfg, tasks: list[str], train_per_task: int, t
     text_mask = torch.arange(s_max, device=device)[None] < torch.tensor(text_len, device=device)[:, None]
     action = torch.cat(acts["action"]).float()
     gen = torch.Generator().manual_seed(SEED)
-    noise = torch.randn(action.shape, generator=gen).to(device)
+    # get_action denoises config.action_horizon steps (50 in the released checkpoint), more than the demo
+    # chunk (16 for LIBERO). The action tokens attend to each other, so sample the model's own length.
+    horizon = model.action_head.config.action_horizon
+    if horizon < action.shape[1]:
+        raise ValueError(f"the model samples {horizon} action steps, fewer than the demo chunk's {action.shape[1]}")
+    noise = torch.randn((len(action), horizon, action.shape[2]), generator=gen).to(device)
 
-    if check > CHECK_FAIL:
-        raise RuntimeError(f"cached-feature sampler differs from GR00T's get_action by {check:.3f} (relative): "
-                           "re-check groot_interp/head.py against the pinned GR00T action head")
     if check > CHECK_WARN:
         print(f"WARNING: cached-feature sampler differs from GR00T's get_action by {check:.3f} (relative)", flush=True)
     print(f"probe: {len(frames)} frames x {len(tasks)} instructions, {images[0].shape[1]} image + up to {s_max} "
           f"text tokens; check vs get_action: {check:.4f} relative", flush=True)
     return Probe(
         tasks=list(tasks), frames=frames, own=torch.tensor(own, device=device), test=torch.tensor(test, device=device),
-        image=torch.stack(images), text=text, text_mask=text_mask,
+        image=image, text=text, text_mask=text_mask,
         state=torch.cat(acts["state"]), embodiment_id=torch.cat(acts["embodiment_id"]),
         action=action, action_mask=torch.cat(acts["action_mask"]).float(), noise=noise,
-        meta={"seed": SEED, "early": early, "test_every": TEST_EVERY, "check_vs_get_action": check,
+        meta={"seed": SEED, "action_horizon": horizon, "early": early, "test_every": TEST_EVERY, "check_vs_get_action": check,
               "train_per_task": train_per_task, "test_per_task": test_per_task},
     )
 
 
+def shrink(model) -> None:
+    """Free the GPU memory the analyses do not need once the probe set is built: the VLM, and the fp32
+    copies of the action head's linear weights. Autocast casts those to bf16 at every use anyway, and for
+    DAS keeps one bf16 copy per block and denoising step for the backward pass (up to ~10 GB), so holding
+    them in bf16 changes memory but not one bit of the output (tests/check_groot_head.py)."""
+    model.backbone = None
+    if AMP:
+        for module in model.action_head.modules():
+            if isinstance(module, torch.nn.Linear):
+                module.to(torch.bfloat16)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def load(run: str, node_path: str, weights: str, tasks: list[str] | None, train_per_task: int,
          test_per_task: int, early: float):
-    """(node, model, probe) for the command-line tools. tasks=None: the tasks the node has seen (all
-    of the probe tasks A–E for the base model)."""
+    """(node, model, probe) for the command-line tools; only the model's action head is left usable.
+    tasks=None: the tasks the node has seen (all of the probe tasks A–E for the base model)."""
     from vlu.model import build_processor, gr00t_config, load_model, modality_configs
     from vlu.nodes import Node
 
@@ -222,17 +247,21 @@ def load(run: str, node_path: str, weights: str, tasks: list[str] | None, train_
     model.requires_grad_(False)
     probe = build_probe(model, processor, modality_configs(config), tasks, train_per_task, test_per_task, early)
     probe.meta.update(node=str(node), weights=weights)
+    shrink(model)
     return node, model, probe
 
 
-def out_dir(node, weights: str) -> Path:
-    return node.dir / "interp" / weights
+def out_dir(node, args) -> Path:
+    path = Path(args.out) if args.out else node.dir / "interp" / args.weights
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def add_probe_args(parser) -> None:
     parser.add_argument("--run", required=True)
     parser.add_argument("--node", required=True, help='op path, e.g. LA/LB/LC; "" = base model')
     parser.add_argument("--weights", default="final")
+    parser.add_argument("--out", default="", help="folder for the results (default: <node dir>/interp/<weights>)")
     parser.add_argument("--tasks", default="", help="task letters, e.g. A,B,C (default: the tasks the node has seen)")
     parser.add_argument("--train-frames", type=int, default=64, help="probe frames per task from training demos")
     parser.add_argument("--test-frames", type=int, default=32, help="probe frames per task from held-out demos")
